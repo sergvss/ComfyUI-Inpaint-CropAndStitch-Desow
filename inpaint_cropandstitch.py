@@ -106,8 +106,13 @@ class ProcessorLogic(ABC):
             resized_image = self.rescale_i(inpainted_image, ctc_w, ctc_h, downscale_algorithm)
 
         if blend_pixels > 0:
-            # Генерируем прямоугольную edge-маску с плавным затуханием к краям
-            edge_mask = self._make_edge_blend_mask(ctc_h, ctc_w, blend_pixels, canvas_image.device)
+            # Определяем, какие края кропа прижаты к границе оригинала
+            blend_left = ctc_x > cto_x
+            blend_top = ctc_y > cto_y
+            blend_right = (ctc_x + ctc_w) < (cto_x + cto_w)
+            blend_bottom = (ctc_y + ctc_h) < (cto_y + cto_h)
+
+            edge_mask = self._make_edge_blend_mask(ctc_h, ctc_w, blend_pixels, canvas_image.device, blend_left, blend_top, blend_right, blend_bottom)
             edge_mask = edge_mask.unsqueeze(0).unsqueeze(-1)  # [1, H, W, 1] для broadcast
 
             canvas_crop = canvas_image[:, ctc_y:ctc_y + ctc_h, ctc_x:ctc_x + ctc_w]
@@ -122,8 +127,8 @@ class ProcessorLogic(ABC):
 
         return output_image
 
-    def _make_edge_blend_mask(self, height, width, blend_pixels, device):
-        # Линейный градиент от 0 до 1 по каждому краю, перемножение = плавная рамка
+    def _make_edge_blend_mask(self, height, width, blend_pixels, device, blend_left=True, blend_top=True, blend_right=True, blend_bottom=True):
+        # Линейный градиент от 0 до 1 только на тех краях, которые не прижаты к границе оригинала
         mask = torch.ones(height, width, device=device)
 
         if blend_pixels <= 0:
@@ -131,15 +136,16 @@ class ProcessorLogic(ABC):
 
         bp = min(blend_pixels, height // 2, width // 2)
 
-        # Горизонтальный градиент (левый и правый края)
-        ramp_h = torch.linspace(0.0, 1.0, bp, device=device)
-        mask[:, :bp] *= ramp_h.unsqueeze(0)        # левый край
-        mask[:, -bp:] *= ramp_h.flip(0).unsqueeze(0)  # правый край
+        ramp = torch.linspace(0.0, 1.0, bp, device=device)
 
-        # Вертикальный градиент (верхний и нижний края)
-        ramp_v = torch.linspace(0.0, 1.0, bp, device=device)
-        mask[:bp, :] *= ramp_v.unsqueeze(1)        # верхний край
-        mask[-bp:, :] *= ramp_v.flip(0).unsqueeze(1)  # нижний край
+        if blend_left:
+            mask[:, :bp] *= ramp.unsqueeze(0)
+        if blend_right:
+            mask[:, -bp:] *= ramp.flip(0).unsqueeze(0)
+        if blend_top:
+            mask[:bp, :] *= ramp.unsqueeze(1)
+        if blend_bottom:
+            mask[-bp:, :] *= ramp.flip(0).unsqueeze(1)
 
         return mask
 
