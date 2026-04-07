@@ -94,6 +94,55 @@ class ProcessorLogic(ABC):
     def stitch_magic_im(self, canvas_image, inpainted_image, mask, ctc_x, ctc_y, ctc_w, ctc_h, cto_x, cto_y, cto_w, cto_h, downscale_algorithm, upscale_algorithm):
         pass
 
+    def stitch_full_im(self, canvas_image, inpainted_image, ctc_x, ctc_y, ctc_w, ctc_h, cto_x, cto_y, cto_w, cto_h, downscale_algorithm, upscale_algorithm, blend_pixels=0):
+        # Вставка всего кропа с опциональным размытием краёв
+        canvas_image = canvas_image.clone()
+        inpainted_image = inpainted_image.clone()
+
+        B, h, w, _ = inpainted_image.shape
+        if ctc_w > w or ctc_h > h:
+            resized_image = self.rescale_i(inpainted_image, ctc_w, ctc_h, upscale_algorithm)
+        else:
+            resized_image = self.rescale_i(inpainted_image, ctc_w, ctc_h, downscale_algorithm)
+
+        if blend_pixels > 0:
+            # Генерируем прямоугольную edge-маску с плавным затуханием к краям
+            edge_mask = self._make_edge_blend_mask(ctc_h, ctc_w, blend_pixels, canvas_image.device)
+            edge_mask = edge_mask.unsqueeze(0).unsqueeze(-1)  # [1, H, W, 1] для broadcast
+
+            canvas_crop = canvas_image[:, ctc_y:ctc_y + ctc_h, ctc_x:ctc_x + ctc_w]
+            blended = edge_mask * resized_image + (1.0 - edge_mask) * canvas_crop
+            canvas_image[:, ctc_y:ctc_y + ctc_h, ctc_x:ctc_x + ctc_w] = blended
+        else:
+            # Жёсткая вставка без блендинга
+            canvas_image[:, ctc_y:ctc_y + ctc_h, ctc_x:ctc_x + ctc_w] = resized_image
+
+        # Вырезаем область оригинального изображения
+        output_image = canvas_image[:, cto_y:cto_y + cto_h, cto_x:cto_x + cto_w]
+
+        return output_image
+
+    def _make_edge_blend_mask(self, height, width, blend_pixels, device):
+        # Линейный градиент от 0 до 1 по каждому краю, перемножение = плавная рамка
+        mask = torch.ones(height, width, device=device)
+
+        if blend_pixels <= 0:
+            return mask
+
+        bp = min(blend_pixels, height // 2, width // 2)
+
+        # Горизонтальный градиент (левый и правый края)
+        ramp_h = torch.linspace(0.0, 1.0, bp, device=device)
+        mask[:, :bp] *= ramp_h.unsqueeze(0)        # левый край
+        mask[:, -bp:] *= ramp_h.flip(0).unsqueeze(0)  # правый край
+
+        # Вертикальный градиент (верхний и нижний края)
+        ramp_v = torch.linspace(0.0, 1.0, bp, device=device)
+        mask[:bp, :] *= ramp_v.unsqueeze(1)        # верхний край
+        mask[-bp:, :] *= ramp_v.flip(0).unsqueeze(1)  # нижний край
+
+        return mask
+
 
 class CPUProcessorLogic(ProcessorLogic):
     def rescale_i(self, samples, width, height, algorithm: str):
@@ -1645,13 +1694,94 @@ class InpaintStitchImproved:
 
         return (output_image,)
 
+class InpaintStitchFull:
+    """
+    Вставляет весь кроп обратно в оригинальное изображение без учёта маски.
+    В отличие от InpaintStitchImproved, не блендит по маске,
+    а заменяет область целиком с опциональным размытием краёв.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "stitcher": ("STITCHER",),
+                "inpainted_image": ("IMAGE",),
+                "blend_pixels": ("INT", {"default": 16, "min": 0, "max": 512, "step": 1, "tooltip": "Edge blend width in pixels. 0 = hard edge, higher = softer transition at crop borders."}),
+            }
+        }
+
+    CATEGORY = "inpaint"
+    DESCRIPTION = "Stitches the full cropped image back without mask blending - replaces the entire cropped region"
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+
+    FUNCTION = "inpaint_stitch_full"
+
+    def inpaint_stitch_full(self, stitcher, inpainted_image, blend_pixels=16):
+        inpainted_image = inpainted_image.clone()
+        results = []
+
+        device_mode = stitcher.get('device_mode', 'cpu (compatible)')
+
+        if device_mode == "gpu (much faster)":
+            device = comfy.model_management.get_torch_device()
+            inpainted_image = inpainted_image.to(device)
+            processor = GPUProcessorLogic()
+        else:
+            device = torch.device("cpu")
+            processor = CPUProcessorLogic()
+
+        # Переносим данные stitcher на нужное устройство
+        for key in ['canvas_image']:
+            if key in stitcher:
+                stitcher[key] = [t.to(device) if torch.is_tensor(t) else t for t in stitcher[key]]
+
+        batch_size = inpainted_image.shape[0]
+        assert len(stitcher['cropped_to_canvas_x']) == batch_size or len(stitcher['cropped_to_canvas_x']) == 1, \
+            "Stitch batch size doesn't match image batch size"
+
+        # Режим одного stitcher для нескольких изображений
+        override = len(stitcher['cropped_to_canvas_x']) != batch_size and len(stitcher['cropped_to_canvas_x']) == 1
+
+        for i in range(batch_size):
+            one_image = inpainted_image[i:i+1]
+
+            idx = 0 if override else i
+            canvas_image = stitcher['canvas_image'][idx]
+            ctc_x = stitcher['cropped_to_canvas_x'][idx]
+            ctc_y = stitcher['cropped_to_canvas_y'][idx]
+            ctc_w = stitcher['cropped_to_canvas_w'][idx]
+            ctc_h = stitcher['cropped_to_canvas_h'][idx]
+            cto_x = stitcher['canvas_to_orig_x'][idx]
+            cto_y = stitcher['canvas_to_orig_y'][idx]
+            cto_w = stitcher['canvas_to_orig_w'][idx]
+            cto_h = stitcher['canvas_to_orig_h'][idx]
+
+            # Вставка без маски с опциональным размытием краёв
+            output = processor.stitch_full_im(
+                canvas_image, one_image,
+                ctc_x, ctc_y, ctc_w, ctc_h,
+                cto_x, cto_y, cto_w, cto_h,
+                stitcher['downscale_algorithm'],
+                stitcher['upscale_algorithm'],
+                blend_pixels=blend_pixels,
+            )
+            results.append(output.squeeze(0))
+
+        result_batch = torch.stack(results, dim=0).cpu()
+        return (result_batch,)
+
+
 # Mappings for ComfyUI
 NODE_CLASS_MAPPINGS = {
     "InpaintCropImproved": InpaintCropImproved,
-    "InpaintStitchImproved": InpaintStitchImproved
+    "InpaintStitchImproved": InpaintStitchImproved,
+    "InpaintStitchFull": InpaintStitchFull,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "InpaintCropImproved": "Inpaint Crop Improved",
-    "InpaintStitchImproved": "Inpaint Stitch Improved"
+    "InpaintStitchImproved": "Inpaint Stitch Improved",
+    "InpaintStitchFull": "Inpaint Stitch Full",
 }
