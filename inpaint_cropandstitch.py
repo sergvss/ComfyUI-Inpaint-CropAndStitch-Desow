@@ -1400,6 +1400,17 @@ class InpaintCropImproved:
         assert image.ndimension() == 4, f"Expected 4 dimensions for image, got {image.ndimension()}"
         assert mask.ndimension() == 3, f"Expected 3 dimensions for mask, got {mask.ndimension()}"
         assert optional_context_mask.ndimension() == 3, f"Expected 3 dimensions for optional_context_mask, got {optional_context_mask.ndimension()}"
+
+        # Auto-fix рассинхрона размеров mask/image (Desow): разные пути ресайза image
+        # (ImageScaleToTotalPixels) vs SAM-mask (sam3DecodeMaskFromText) дают расхождение
+        # в пару пикселей на портретных фото (image 1024x1280 vs mask 1017x1289) -> assert
+        # ниже падал AssertionError. Ресайзим mask/context_mask под H×W картинки; объект не сдвигается.
+        _target_hw = tuple(image.shape[1:3])
+        if tuple(mask.shape[1:]) != _target_hw:
+            mask = TF.interpolate(mask.unsqueeze(1), size=_target_hw, mode="bilinear", align_corners=False).squeeze(1)
+        if tuple(optional_context_mask.shape[1:]) != _target_hw:
+            optional_context_mask = TF.interpolate(optional_context_mask.unsqueeze(1), size=_target_hw, mode="bilinear", align_corners=False).squeeze(1)
+
         assert mask.shape[1:] == image.shape[1:3], f"Mask dimensions do not match image dimensions. Expected {image.shape[1:3]}, got {mask.shape[1:]}"
         assert optional_context_mask.shape[1:] == image.shape[1:3], f"optional_context_mask dimensions do not match image dimensions. Expected {image.shape[1:3]}, got {optional_context_mask.shape[1:]}"
         assert mask.shape[0] == image.shape[0], f"Mask batch does not match image batch. Expected {image.shape[0]}, got {mask.shape[0]}"
