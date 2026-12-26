@@ -182,7 +182,11 @@ class CPUProcessorLogic(ProcessorLogic):
                 thresholded_mask = mask_np >= threshold
                 closed_mask = binary_closing(thresholded_mask, structure=np.ones((3, 3)), border_value=1)
                 filled_mask = binary_fill_holes(closed_mask)
+                before = mask_np
                 mask_np = np.maximum(mask_np, np.where(filled_mask != 0, threshold, 0))
+                # Desow: чёрно-белая маска не изменилась - остальные пороги дадут то же (1,6 с на кадр впустую)
+                if np.array_equal(mask_np, before) and np.all((before == 0) | (before == 1)):
+                    break
             results.append(torch.from_numpy(mask_np.astype(np.float32)))
         return torch.stack(results, dim=0)
 
@@ -707,7 +711,11 @@ class GPUProcessorLogic(ProcessorLogic):
                 thresholded_mask = mask_np >= threshold
                 closed_mask = binary_closing(thresholded_mask, structure=np.ones((3, 3)), border_value=1)
                 filled_mask = binary_fill_holes(closed_mask)
+                before = mask_np
                 mask_np = np.maximum(mask_np, np.where(filled_mask != 0, threshold, 0))
+                # Desow: чёрно-белая маска не изменилась - остальные пороги дадут то же (1,6 с на кадр впустую)
+                if np.array_equal(mask_np, before) and np.all((before == 0) | (before == 1)):
+                    break
             results.append(torch.from_numpy(mask_np.astype(np.float32)))
         return torch.stack(results, dim=0).to(original_device)
 
